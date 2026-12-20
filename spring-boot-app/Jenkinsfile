@@ -1,5 +1,5 @@
 // Pipeline from SCM: CTodkar/CICD_Jenkins, script path spring-boot-app/Jenkinsfile.
-// The agent needs Maven and a JDK that can compile Java 11 sources.
+// The agent needs Docker, Maven and a JDK that can compile Java 11 sources.
 pipeline {
     agent any
 
@@ -11,7 +11,10 @@ pipeline {
     stages {
         stage('Checkout') {
             steps {
-                checkout scm
+                script {
+                    def revision = checkout scm
+                    env.IMAGE_TAG = "${env.BUILD_NUMBER}-${revision.GIT_COMMIT.take(12)}"
+                }
             }
         }
 
@@ -54,6 +57,71 @@ pipeline {
                             } else {
                                 bat scan
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Build Docker image') {
+            steps {
+                dir('spring-boot-app') {
+                    script {
+                        if (isUnix()) {
+                            sh 'docker build -t "cicd-jenkins:$IMAGE_TAG" .'
+                        } else {
+                            bat 'docker build -t "cicd-jenkins:%IMAGE_TAG%" .'
+                        }
+                    }
+                }
+            }
+        }
+
+        // Configure namespace/repository and a username + access token credential in Jenkins.
+        stage('Publish to Docker Hub') {
+            when {
+                expression {
+                    def branch = env.BRANCH_NAME ?: env.GIT_BRANCH
+                    return branch in ['main', 'origin/main'] && !env.CHANGE_ID && !env.TAG_NAME &&
+                        env.DOCKERHUB_REPOSITORY?.trim() && env.DOCKERHUB_CREDENTIALS_ID?.trim()
+                }
+            }
+            steps {
+                script {
+                    if (!(env.DOCKERHUB_REPOSITORY ==~ /[a-z0-9]+([_-][a-z0-9]+)*\/[a-z0-9]+([._-][a-z0-9]+)*/)) {
+                        error 'Expected DOCKERHUB_REPOSITORY in lowercase namespace/repository format'
+                    }
+                    def image = "docker.io/${env.DOCKERHUB_REPOSITORY}:${env.IMAGE_TAG}"
+                    dir("${pwd(tmp: true)}/docker-${env.IMAGE_TAG}") {
+                        try {
+                            withEnv(["DOCKER_CONFIG=${pwd()}", "PUBLISH_IMAGE=${image}"]) {
+                                withCredentials([usernamePassword(credentialsId: env.DOCKERHUB_CREDENTIALS_ID,
+                                    usernameVariable: 'HUB_USER', passwordVariable: 'HUB_TOKEN')]) {
+                                    if (isUnix()) {
+                                        sh '''
+                                            set +x
+                                            umask 077
+                                            auth=$(printf '%s:%s' "$HUB_USER" "$HUB_TOKEN" | base64 | tr -d '\\r\\n')
+                                            printf '{"auths":{"https://index.docker.io/v1/":{"auth":"%s"}}}' "$auth" > config.json
+                                        '''
+                                    } else {
+                                        powershell '''
+                                            $ErrorActionPreference = 'Stop'
+                                            $bytes = [Text.Encoding]::UTF8.GetBytes($env:HUB_USER + ':' + $env:HUB_TOKEN)
+                                            $auth = [Convert]::ToBase64String($bytes)
+                                            @{auths=@{'https://index.docker.io/v1/'=@{auth=$auth}}} |
+                                                ConvertTo-Json -Depth 4 | Set-Content -Encoding ASCII config.json
+                                        '''
+                                    }
+                                }
+                                if (isUnix()) {
+                                    sh 'docker tag "cicd-jenkins:$IMAGE_TAG" "$PUBLISH_IMAGE" && docker push "$PUBLISH_IMAGE"'
+                                } else {
+                                    bat 'docker tag "cicd-jenkins:%IMAGE_TAG%" "%PUBLISH_IMAGE%" && docker push "%PUBLISH_IMAGE%"'
+                                }
+                            }
+                        } finally {
+                            deleteDir()
                         }
                     }
                 }
