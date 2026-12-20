@@ -1,0 +1,63 @@
+// Pipeline from SCM: CTodkar/CICD_Jenkins, script path spring-boot-app/Jenkinsfile.
+// The agent needs Maven and a JDK that can compile Java 11 sources.
+pipeline {
+    agent any
+
+    options {
+        skipDefaultCheckout(true)
+        timeout(time: 30, unit: 'MINUTES')
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Build and test') {
+            steps {
+                dir('spring-boot-app') {
+                    script {
+                        if (isUnix()) {
+                            sh 'mvn -B -ntp clean verify'
+                        } else {
+                            bat 'mvn -B -ntp clean verify'
+                        }
+                    }
+                }
+                archiveArtifacts artifacts: 'spring-boot-app/target/spring-boot-web.jar', fingerprint: true
+            }
+            post {
+                always {
+                    junit testResults: 'spring-boot-app/target/surefire-reports/TEST-*.xml', allowEmptyResults: true
+                }
+            }
+        }
+
+        // Set both values in trusted Jenkins configuration. The ID refers to a Secret text credential.
+        stage('SonarQube analysis') {
+            when {
+                expression {
+                    def branch = env.BRANCH_NAME ?: env.GIT_BRANCH
+                    return branch in ['main', 'origin/main'] && !env.CHANGE_ID &&
+                        env.SONAR_HOST_URL?.trim() && env.SONAR_CREDENTIALS_ID?.trim()
+                }
+            }
+            steps {
+                dir('spring-boot-app') {
+                    withCredentials([string(credentialsId: env.SONAR_CREDENTIALS_ID, variable: 'SONAR_TOKEN')]) {
+                        script {
+                            def scan = 'mvn -B -ntp org.sonarsource.scanner.maven:sonar-maven-plugin:5.0.0.4389:sonar -Dsonar.projectKey=CTodkar_CICD_Jenkins'
+                            if (isUnix()) {
+                                sh scan
+                            } else {
+                                bat scan
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
