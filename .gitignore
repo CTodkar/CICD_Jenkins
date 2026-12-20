@@ -1,0 +1,19 @@
+# Maven build output
+target/
+*.class
+
+# IntelliJ IDEA, Eclipse and VS Code
+.idea/
+*.iml
+.classpath
+.project
+.settings/
+.vscode/
+
+# Local environment variables
+.env
+.env.*
+!.env.example
+
+# Runtime logs
+*.log
