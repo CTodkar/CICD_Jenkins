@@ -13,6 +13,11 @@ pipeline {
             steps {
                 script {
                     def revision = checkout scm
+                    env.PUBLISHED_IMAGE = ''
+                    def head = isUnix() ? sh(script: 'git log -1 --oneline', returnStdout: true) :
+                        bat(script: '@git log -1 --oneline', returnStdout: true)
+                    // A manifest-only push must not trigger another publish/update cycle.
+                    env.IMAGE_UPDATE = head.contains('[jenkins-image]') ? 'yes' : 'no'
                     env.IMAGE_TAG = "${env.BUILD_NUMBER}-${revision.GIT_COMMIT.take(12)}"
                 }
             }
@@ -82,7 +87,7 @@ pipeline {
             when {
                 expression {
                     def branch = env.BRANCH_NAME ?: env.GIT_BRANCH
-                    return branch in ['main', 'origin/main'] && !env.CHANGE_ID && !env.TAG_NAME &&
+                    return branch in ['main', 'origin/main'] && !env.CHANGE_ID && !env.TAG_NAME && env.IMAGE_UPDATE != 'yes' &&
                         env.DOCKERHUB_REPOSITORY?.trim() && env.DOCKERHUB_CREDENTIALS_ID?.trim()
                 }
             }
@@ -122,6 +127,53 @@ pipeline {
                             }
                         } finally {
                             deleteDir()
+                        }
+                    }
+                    env.PUBLISHED_IMAGE = image
+                }
+            }
+        }
+
+        // GITHUB_CREDENTIALS_ID selects a Jenkins username + token with repository contents write access.
+        stage('Update Kubernetes image') {
+            when {
+                expression {
+                    def branch = env.BRANCH_NAME ?: env.GIT_BRANCH
+                    return branch in ['main', 'origin/main'] && !env.CHANGE_ID && !env.TAG_NAME &&
+                        env.PUBLISHED_IMAGE?.trim() && env.GITHUB_CREDENTIALS_ID?.trim()
+                }
+            }
+            steps {
+                script {
+                    def path = 'spring-boot-app-manifests/deployment.yml'
+                    def manifest = readFile(file: path, encoding: 'UTF-8')
+                    def lines = manifest.readLines().findAll { it.trim().startsWith('image:') }
+                    if (lines.size() != 1 || !manifest.contains('name: spring-boot-app')) {
+                        error 'Expected a single image in the Spring Boot Deployment'
+                    }
+                    def updated = manifest.replace(lines[0], lines[0].replaceFirst(/image:.*/, "image: ${env.PUBLISHED_IMAGE}"))
+                    if (updated == manifest) {
+                        echo 'Deployment already uses this image'
+                        return
+                    }
+
+                    input message: "Update ${path} on CTodkar/CICD_Jenkins main to ${env.PUBLISHED_IMAGE}?", ok: 'Commit and push'
+                    writeFile file: path, text: updated, encoding: 'UTF-8'
+                    def commit = 'git -c user.name=Jenkins -c user.email=jenkins@ci.invalid ' +
+                        'commit --only -m "Update Spring Boot deployment image [jenkins-image]" -- ' + path
+                    if (isUnix()) {
+                        sh commit
+                    } else {
+                        bat commit
+                    }
+
+                    // A normal push rejects stale builds if main advanced during the run.
+                    withCredentials([gitUsernamePassword(credentialsId: env.GITHUB_CREDENTIALS_ID, gitToolName: 'Default')]) {
+                        def push = 'git -c credential.helper= push https://github.com/CTodkar/CICD_Jenkins.git HEAD:refs/heads/main'
+                        if (isUnix()) {
+                            sh push
+                        } else {
+                            bat push
                         }
                     }
                 }
